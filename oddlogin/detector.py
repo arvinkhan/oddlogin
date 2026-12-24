@@ -32,6 +32,7 @@ class Detector:
         self.prior = prior
         self.window = window
         self.learn = learn  # logins needed before a user's IP and hours are judged
+        # TODO: slow guessing gets past this, one try every few minutes never adds up
         self.failures = SlidingWindow(window)
         self.usual_failures = RunningStats()  # wrong tries before a login that worked
         self.ips = defaultdict(set)
