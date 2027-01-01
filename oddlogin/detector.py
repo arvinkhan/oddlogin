@@ -8,7 +8,7 @@ from .score import RunningStats, bayes, tail_bound
 from .window import SlidingWindow
 
 # How often each signal shows up during an attack. These are guesses, not measurements.
-GIVEN_ATTACK = {"burst": 0.7, "new_ip": 0.9, "odd_hour": 0.5}
+GIVEN_ATTACK = {"guessing": 0.7, "new_ip": 0.9, "odd_hour": 0.5}
 Z_LIMIT = 4
 QUIET = timedelta(minutes=10)
 
@@ -27,14 +27,16 @@ class Detector:
     passwords cannot slowly make that look normal.
     """
 
-    def __init__(self, threshold=0.5, prior=0.01, window=60, learn=20):
+    def __init__(self, threshold=0.5, prior=0.01, window=60, slow_window=3600, learn=20):
         self.threshold = threshold
         self.prior = prior
         self.window = window
+        self.slow_window = slow_window
         self.learn = learn  # logins needed before a user's IP and hours are judged
-        # TODO: slow guessing gets past this, one try every few minutes never adds up
-        self.failures = SlidingWindow(window)
+        self.failures = SlidingWindow(window)  # catches hammering
+        self.slow_failures = SlidingWindow(slow_window)  # catches one try every few minutes
         self.usual_failures = RunningStats()  # wrong tries before a login that worked
+        self.usual_slow = RunningStats()  # the same, over the slow window
         self.ips = defaultdict(set)
         self.hours = defaultdict(Counter)
         self.checked = Counter()  # normal logins each signal was tested on
@@ -44,25 +46,32 @@ class Detector:
         """Return (chance of an attack, reasons) for one login."""
         if event.ok:
             failures = self.failures.count(event.ip, event.time)
+            slow = self.slow_failures.count(event.ip, event.time)
         else:
             failures = self.failures.add(event.ip, event.time)
+            slow = self.slow_failures.add(event.ip, event.time)
 
-        signals = self._signals(event, failures)
+        signals = self._signals(event, failures, slow)
         score = bayes(self.prior, [
             (GIVEN_ATTACK[name], given_normal) if why else (1 - GIVEN_ATTACK[name], 1 - given_normal)
             for name, (why, given_normal) in signals.items()
         ])
         if event.ok and score < self.threshold:
-            self._learn(event, failures, signals)
+            self._learn(event, failures, slow, signals)
         return score, tuple(why for why, _ in signals.values() if why)
 
-    def _signals(self, event, failures):
+    def _signals(self, event, failures, slow):
         """For each signal we can judge: a reason (None if quiet) and P(it goes off | normal)."""
-        z = self.usual_failures.z(failures)
+        # Both windows count the same failures, so they make one signal: whichever looks
+        # stranger. Two signals would hold one forgotten password against you twice.
+        z, slow_z = self.usual_failures.z(failures), self.usual_slow.z(slow)
+        count, span = failures, f"{self.window} s"
+        if slow_z > z:
+            z, count, span = slow_z, slow, f"{self.slow_window // 60} min"
         if z >= Z_LIMIT:
-            signals = {"burst": (f"{failures} failed logins from this IP in {self.window} s", tail_bound(z))}
+            signals = {"guessing": (f"{count} failed logins from this IP in {span}", tail_bound(z))}
         else:
-            signals = {"burst": (None, tail_bound(Z_LIMIT))}
+            signals = {"guessing": (None, tail_bound(Z_LIMIT))}
 
         user, hours = event.user, self.hours.get(event.user)
         if hours and sum(hours.values()) >= self.learn:
@@ -79,8 +88,9 @@ class Detector:
         # +1 and +2 so that something we have never seen counts as rare, not impossible
         return (self.fired[name] + 1) / (self.checked[name] + 2)
 
-    def _learn(self, event, failures, signals):
+    def _learn(self, event, failures, slow, signals):
         self.usual_failures.add(failures)
+        self.usual_slow.add(slow)
         self.ips[event.user].add(event.ip)
         self.hours[event.user][event.time.hour] += 1
         for name, (why, _) in signals.items():
